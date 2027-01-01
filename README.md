@@ -1,42 +1,112 @@
 ![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
 
-# Tiny Tapeout Verilog Project Template
+# AES-128 Encryption Core for Tiny Tapeout
 
-- [Read the documentation for project](docs/info.md)
+A compact AES-128 encryption core in Verilog, designed for [Tiny Tapeout](https://tinytapeout.com). It reuses one round of hardware for all 10 AES rounds and loads data one byte at a time to fit Tiny Tapeout's pins.
 
-## What is Tiny Tapeout?
+| | |
+|---|---|
+| Function | AES-128 encryption of single 128-bit blocks |
+| Latency | 10 clock cycles from `start` to `done` |
+| Target clock | 50 MHz |
+| Size | 4x2 tiles |
+| Interface | 8-bit data in, 8-bit data out, 8 control inputs |
+| Licence | Apache 2.0 |
 
-Tiny Tapeout is an educational project that aims to make it easier and cheaper than ever to get your digital and analog designs manufactured on a real chip.
+## How it works
 
-To learn more and get started, visit https://tinytapeout.com.
+```
+key, plaintext        +-----------------------------------------+
+(1 byte at a time) -> | 128-bit key and plaintext registers     |
+                      +-------------------+---------------------+
+                                          | start
+                      +-------------------v---------------------+
+                      | One AES round, used 10 times            |
+                      | SubBytes > ShiftRows > MixColumns > Key |
+                      |       next round key made each cycle    |
+                      +-------------------+---------------------+
+                                          | done
+ciphertext            +-------------------v---------------------+
+(1 byte at a time) <- | 128-bit ciphertext register, byte mux   |
+                      +-----------------------------------------+
+```
 
-## Set up your Verilog project
+- **One shared round.** Reusing the same logic saves area compared with building all 10 rounds.
+- **Round keys on the fly.** Each key is worked out in the cycle that needs it, so none are stored in advance.
+- **No setup cycle.** The first key addition happens on the `start` edge.
+- **Final round.** MixColumns is skipped in round 10, as AES requires.
 
-1. Add your Verilog files to the `src` folder.
-2. Edit the [info.yaml](info.yaml) and update information about your project, paying special attention to the `source_files` and `top_module` properties. If you are upgrading an existing Tiny Tapeout project, check out our [online info.yaml migration tool](https://tinytapeout.github.io/tt-yaml-upgrade-tool/).
-3. Edit [docs/info.md](docs/info.md) and add a description of your project.
-4. Adapt the testbench to your design. See [test/README.md](test/README.md) for more information.
+## Pins
 
-The GitHub action will automatically build the ASIC files using [LibreLane](https://www.zerotoasiccourse.com/terminology/librelane/).
+| Pin | Direction | Use |
+|---|---|---|
+| `ui[7:0]` | Input | Key or plaintext byte |
+| `uio[4:0]` | Input | Byte index: 0–15 for key, 16–31 for plaintext, 0–15 for reading ciphertext |
+| `uio[5]` | Input | Write enable |
+| `uio[6]` | Input | Start |
+| `uio[7]` | Input | Output select |
+| `uo[7:0]` | Output | Ciphertext byte when output select is 1 |
+| `uo[0]` | Output | `done` when output select is 0 |
 
-## Enable GitHub actions to build the results page
+## Encrypt a block
 
-- [Enabling GitHub Pages](https://tinytapeout.com/faq/#my-github-action-is-failing-on-the-pages-part)
+Byte 0 is the most significant byte.
 
-## Resources
+1. Hold `rst_n` low for at least 2 clock cycles, then release it.
+2. Write the 16 key bytes to indexes 0–15 with write enable high, one per clock.
+3. Write the 16 plaintext bytes to indexes 16–31 in the same way.
+4. Set write enable low and pulse start for one clock.
+5. Keep output select low and wait for `done` on `uo[0]`. It is high for one clock.
+6. Set output select high and step the index from 0 to 15 to read the ciphertext.
 
-- [FAQ](https://tinytapeout.com/faq/)
-- [Digital design lessons](https://tinytapeout.com/digital_design/)
-- [Learn how semiconductors work](https://tinytapeout.com/siliwiz/)
-- [Join the community](https://tinytapeout.com/discord)
-- [Build your design locally](https://www.tinytapeout.com/guides/local-hardening/)
+To encrypt another block with the same key, repeat from step 3.
 
-## What next?
+**Example (FIPS 197, Appendix B)**
 
-- [Submit your design to the next shuttle](https://app.tinytapeout.com/).
-- Edit [this README](README.md) and explain your design, how it works, and how to test it.
-- Share your project on your social network of choice:
-  - LinkedIn [#tinytapeout](https://www.linkedin.com/search/results/content/?keywords=%23tinytapeout) [@TinyTapeout](https://www.linkedin.com/company/100708654/)
-  - Mastodon [#tinytapeout](https://chaos.social/tags/tinytapeout) [@matthewvenn](https://chaos.social/@matthewvenn)
-  - X (formerly Twitter) [#tinytapeout](https://twitter.com/hashtag/tinytapeout) [@tinytapeout](https://twitter.com/tinytapeout)
-  - Bluesky [@tinytapeout.com](https://bsky.app/profile/tinytapeout.com)
+```
+Key:        2b7e151628aed2a6abf7158809cf4f3c
+Plaintext:  3243f6a8885a308d313198a2e0370734
+Ciphertext: 3925841d02dc09fbdc118597196a0b32
+```
+
+## Run the tests
+
+You need Python 3, Make and [Icarus Verilog](https://steveicarus.github.io/iverilog/).
+
+```sh
+cd test
+pip install -r requirements.txt
+make
+```
+
+The [cocotb](https://www.cocotb.org/) test checks the core against known AES-128 results, including vectors from FIPS 197 and NIST SP 800-38A. The testbench also models the shared `uio` pins, so it catches a pin used as an input and an output at once.
+
+## Files
+
+| Path | Contents |
+|---|---|
+| `src/tt_um_lche0227_ZeeC05_aes_optimized_top.v` | Tiny Tapeout wrapper and byte interface |
+| `src/aes_optimized_top.v` | Control logic, AES round and key schedule |
+| `src/sub_byte.v`, `src/sbox.v` | SubBytes and the S-box table |
+| `src/shift_row.v` | ShiftRows |
+| `src/mix_col.v` | MixColumns |
+| `test/` | Testbench and test vectors |
+| `docs/info.md` | Tiny Tapeout datasheet |
+
+## Limits
+
+- Encryption only. There is no decryption.
+- It handles one block at a time. Modes such as CBC, CTR and GCM need outside logic.
+- It has no protection against side-channel attacks such as power analysis. Use it for learning, not for protecting real data.
+
+## Contributing
+
+Bug reports, questions and pull requests are welcome. Please run the tests before you open a pull request.
+
+## Authors
+
+[lche0227](https://github.com/lche0227) and [ZeeC05](https://github.com/ZeeC05). Built from the Tiny Tapeout Verilog template.
+
+## Licence
+
+[Apache 2.0](LICENSE)
